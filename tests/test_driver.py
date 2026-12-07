@@ -12,6 +12,7 @@ class Event:
 class BaseSynth:
 	VoiceSetting = RateSetting = RateBoostSetting = PitchSetting = InflectionSetting = VolumeSetting = staticmethod(lambda: object())
 	def __init__(self): pass
+	def terminate(self): self.baseTerminated = True
 	def _percentToParam(self, value, minimum, maximum): return round(minimum + (maximum - minimum) * value / 100)
 	def _paramToPercent(self, value, minimum, maximum): return round((value - minimum) * 100 / (maximum - minimum))
 
@@ -106,6 +107,11 @@ normalSegments, _, _ = captured.pop()[1]
 assert "~n1,0]" in normalSegments[0][0]
 assert normalSegments[0][0].index("~n1,0]") < normalSegments[0][0].index("This must be spoken normally.")
 
+# Document text must not be able to inject inline engine commands.
+driver.speak([r"C:\PROGRA~1 ~r200]fast"])
+injectedSegments, _, _ = captured.pop()[1]
+assert "~r200]fast" not in injectedSegments[0][0] and "PROGRA 1" in injectedSegments[0][0]
+
 driver.speak([PitchCommand(100), "clamped pitch"])
 clampedSegments, _, _ = captured.pop()[1]
 assert f"~f{module.maxPitch}]" in clampedSegments[0][0]
@@ -136,4 +142,38 @@ assert driver.speaking
 driver.speaking = True
 driver.done()
 assert not driver.speaking and len(doneEvent.calls) == 1
+
+# Leading indexes must wait for audio already queued in the player.
+class RecordingPlayer:
+	def __init__(self): self.feeds, self.closed = [], False
+	def feed(self, data, size=None, onDone=None): self.feeds.append(onDone)
+	def idle(self): pass
+	def stop(self): pass
+	def close(self): self.closed = True
+
+player = RecordingPlayer()
+driver.player = player
+driver._generation = 5
+driver._helper = types.SimpleNamespace(poll=lambda: None)
+driver._speakHelperSegment = lambda text, generation: True
+indexCalls = len(indexEvent.calls)
+driver._speakBg_helper([], [7], 5)
+assert len(indexEvent.calls) == indexCalls, "leading index fired before queued audio played"
+player.feeds[0]()
+assert indexEvent.calls[-1]["index"] == 7
+
+# Cancel must tolerate the helper being cleared by another thread.
+import threading as _threading
+driver._use_helper = True
+driver._helper = types.SimpleNamespace(stdin=None)
+driver._helperWriteLock = _threading.Lock()
+driver._bgQueue = module.queue.Queue()
+driver.cancel()
+
+# Termination must close audio and let the base driver save settings.
+driver._helperStateLock = _threading.Lock()
+driver._stop_helper = lambda: None
+driver.bgThread = types.SimpleNamespace(join=lambda timeout: None, is_alive=lambda: False)
+driver.terminate()
+assert player.closed and driver.player is None and driver.baseTerminated
 print("Driver release regressions: OK")

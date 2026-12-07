@@ -98,12 +98,7 @@ class SynthDriver(SynthDriver):
 		path = os.path.join(os.path.dirname(__file__), 'b32_tts.dll')
 		wrapper_path = os.path.join(os.path.dirname(__file__), 'b32_wrapper.dll')
 		self._dll_path = path
-		self.player = None
-		try:
-			currentSoundcardOutput = config.conf['speech']['outputDevice']
-		except:
-			currentSoundcardOutput = config.conf["audio"]["outputDevice"]
-		self.player = nvwave.WavePlayer(1, 11025, 16, outputDevice=currentSoundcardOutput)
+		self.player = nvwave.WavePlayer(1, 11025, 16, outputDevice=config.conf["audio"]["outputDevice"])
 		self._helperWriteLock = threading.Lock()
 		self._helperStateLock = threading.Lock()
 		self._helper = None
@@ -130,7 +125,12 @@ class SynthDriver(SynthDriver):
 			# out-of-process 32-bit helper.
 			self.dll = None
 			self._use_helper = True
-			self._start_helper()
+			try:
+				self._start_helper()
+			except Exception:
+				self.player.close()
+				self.player = None
+				raise
 		self.bgThread = BgThread(self._bgQueue)
 		self.bgThread.start()
 		self.rate = 90
@@ -338,7 +338,10 @@ class SynthDriver(SynthDriver):
 		hasText = False
 		for item in speechSequence:
 			if isinstance(item, str):
-				lst.append(item)
+				# The engine parses "~" as the start of an inline command, so document
+				# text such as "PROGRA~1" or "~r200]" could change voice parameters.
+				# NVDA only names "~" at punctuation level "most", so strip it here.
+				lst.append(item.replace("~", " "))
 				hasText = True
 			elif isinstance(item, IndexCommand):
 				if hasText:
@@ -403,7 +406,7 @@ class SynthDriver(SynthDriver):
 			return True
 		if not self._isCurrent(generation): return
 		self.speaking = True
-		self._notifyIndexes(leadingIndexes, generation)
+		self._queueIndexes(leadingIndexes, generation)
 		for text, indexes in segments:
 			txt = text.translate(self.table).encode('windows-1252', 'replace')
 			self.dll.bst_speak_async(self.handle, on_audio, None, txt, -1, 0, c_float(4 if self.rateBoost else 1), 0)
@@ -415,7 +418,8 @@ class SynthDriver(SynthDriver):
 	def _speakBg_helper(self, segments, leadingIndexes, generation):
 		if not self._isCurrent(generation): return
 		# Restart helper if it died unexpectedly.
-		if self._helper is None or self._helper.poll() is not None:
+		helper = self._helper
+		if helper is None or helper.poll() is not None:
 			try:
 				self._start_helper()
 			except (OSError, RuntimeError):
@@ -424,7 +428,9 @@ class SynthDriver(SynthDriver):
 				return
 		if not self._isCurrent(generation): return
 		self.speaking = True
-		self._notifyIndexes(leadingIndexes, generation)
+		# Queue leading indexes behind audio still playing from the previous
+		# utterance; notifying immediately would advance say all too early.
+		self._queueIndexes(leadingIndexes, generation)
 		for text, indexes in segments:
 			if not self._speakHelperSegment(text, generation):
 				if self.speaking and self._isCurrent(generation):
@@ -499,6 +505,11 @@ class SynthDriver(SynthDriver):
 		self.bgThread.join(timeout=3)
 		if self.bgThread.is_alive():
 			log.error("BeSTspeech background thread did not stop during termination")
+		if self.player:
+			self.player.close()
+			self.player = None
+		# Save settings and unregister the config save action, as the base driver does.
+		super().terminate()
 
 	def _free_direct(self):
 		if self.handle:
@@ -541,13 +552,15 @@ class SynthDriver(SynthDriver):
 				self._bgQueue.task_done()
 		if self.player:
 			self.player.stop()
-		if self._use_helper and self._helper is not None:
+		# The background thread may clear self._helper at any time, so use a snapshot.
+		helper = self._helper
+		if self._use_helper and helper is not None:
 			# Send CANCEL command: text_len == 0
 			try:
 				with self._helperWriteLock:
-					self._helper.stdin.write(struct.pack('<I', 0))
-					self._helper.stdin.flush()
-			except (BrokenPipeError, OSError, ValueError):
+					helper.stdin.write(struct.pack('<I', 0))
+					helper.stdin.flush()
+			except (AttributeError, BrokenPipeError, OSError, ValueError):
 				pass
 
 	def pause(self, switch):
